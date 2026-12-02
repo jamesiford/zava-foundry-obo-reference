@@ -10,7 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Azure.AI.Extensions.OpenAI" Version="2.0.0" />
+    <PackageReference Include="Azure.AI.Extensions.OpenAI" Version="3.0.0" />
     <PackageReference Include="Azure.AI.Projects" Version="2.0.1" />
     <PackageReference Include="Azure.AI.Projects.Agents" Version="2.0.0" />
     <PackageReference Include="Azure.Identity" Version="1.21.0" />
