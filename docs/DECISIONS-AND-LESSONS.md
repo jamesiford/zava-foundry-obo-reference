@@ -122,6 +122,66 @@ in who writes the plumbing."
   `knowledgebases/{kb}/retrieve` with the service identity in `Authorization` and the person's Search token in
   `x-ms-query-source-authorization`.
 
+### A6a. Route A listed unrelated documents: a relevance gate, and a short answer instead of pasted extracts
+
+**The negative case. [observed, 22 Oct]** On route A, Daniel asked Maya's question ("When must we make a hardship call on a delinquent
+account?"). The briefing did not say "No document you have access to answers this question." It listed extracts from two documents
+Daniel can read (Consumer Lending Policy, Member Services FAQ), neither relevant. Nothing from Maya's library appeared, so identity
+isolation held. This was a relevance problem, not a leak. The cause is in our code: the composer printed every hit and showed the
+no-document line only when there were zero hits, on the assumption that "empty means nothing relevant". **[documented]** The Retrieval API
+is optimised for recall, and **[observed]** it returned weak matches rather than an empty list for off-topic questions.
+
+**What Learn says about `relevanceScore`. [documented]** A cosine similarity normalised to 0 to 1, which can be missing; no threshold
+guidance (its examples sit around 0.75 to 0.84); hits are described as unordered. `maximumNumberOfResults` (1 to 25) caps the count only,
+and Learn advises against limiting it. `filterExpression` scopes the query (site, file type, date) and cannot cut weak matches.
+
+**What we measured. [observed, 22 Oct, dev, route A, 12 questions as Daniel and Maya]** Per-question top score for relevant questions:
+**0.671 to 0.812**. For not-relevant questions (the other person's policy question, "What is the capital of France?"): **0.582 to
+0.703**. The ranges overlap. A 0.70 cut-off would drop the relevant shared wire-cutoff question (0.671) and still keep a not-relevant
+one (0.703). **The scores do not separate the two groups, so we did not pick a threshold.** (One question was asked twice; a sample this
+small is a spike, not a calibration. Log lines were matched to questions by order; the repeated identical scores for the shared wire question and for the off-topic question agree. The tester read each answer on screen and confirmed it.)
+
+**Teams. [observed, 22 Oct, dev, route A with the summary]** The tester confirmed a one-to-one Teams chat works. The log agrees: after the new bot
+process started, two `POST /api/messages` returned 202, `SharePointAnswerAgent` was invoked twice, and there were no exceptions. The "Writing the
+answer" progress step is unit-tested; whether Teams shows it as intended was not looked at separately.
+
+**What we built.**
+1. **A relevance gate, off by default. [decision]** `RetrievalRelevanceGate` (bot application layer; one pure, unit-tested function)
+   drops hits whose score is below `Bot:SharePoint:Retrieval:MinRelevance` (0 to 1, default **0**, which cuts nothing). Hits with no score
+   are **kept**, so content is never hidden silently. The order the API returned is never changed. The setting is validated by name in
+   `/health/ready` (never the value). Turn it on only after measuring your own documents.
+2. **A summarisation step that makes the model the relevance judge. [observed]** A prompt agent, `SharePointAnswerAgent` (no tools),
+   receives only this turn's gated extracts, numbered, plus the question, and answers from them only. If they do not answer it, it replies
+   exactly "I don't know" and the bot shows the no-document line. **On the 12 questions it was right every time: 6 answered, 6 "no
+   answer".** If the model is unavailable, the bot falls back to the extracts with the note "Summary unavailable; showing source
+   passages." (fail soft on availability, fail closed on content). `Bot:SharePoint:Retrieval:Summarise=false` restores the old list.
+3. **Route B is unchanged. Route Both:** the retrieval branch is gated and summarised under its own heading and the knowledge-base answer is
+   shown as before. **[open]** The two can repeat the same fact; we did not de-duplicate.
+
+**Latency. [observed, 22 Oct, small samples, different conditions from the 18 Oct figures, so not a benchmark]** Retrieval median about
+**3.9 s**; summary median about **1.3 s** (range 0.9 to 2.5 s); about **5.2 s** in total. For reference the 18 Oct route A figure was about
+3.6 s and route B about 10.5 s (A6). Route A with a summary is still roughly half of route B in these samples.
+
+**Contract rule 4, reworded.** The hosted retrieval agent's rule 4 ("the store decides") stays literally true and the hosted agent is
+unchanged. What it protects is **visibility**: the agent, and Compass code after it, must never decide *what a person is allowed to see*, so
+nothing is pruned, re-ranked or second-guessed on permission grounds. It was never a promise about **relevance**. SharePoint decides what
+the person may read; the bot's application layer may then decide what is worth showing or summarising. The gate and the summariser only ever
+**remove or condense** what the store already allowed; they cannot add a document, and they receive no token, person id or history.
+
+**Injection and the content filter. [observed, 22 Oct, answer agent called directly with synthetic extracts]** A relevant question gives a
+cited answer. An irrelevant or off-topic question gives exactly "I don't know". An instruction inside a relevant extract is ignored. An
+injection inside an extract paired with an irrelevant question was **blocked by the Azure OpenAI content filter**; the bot then takes the
+fallback path and shows the extracts. **[open]** That fallback shows the raw passages, which is the behaviour the summary was meant to avoid;
+the person still sees only what they can read.
+
+**Privacy. [observed, 22 Oct] [open]** Foundry platform tracing records the answer agent's input and output text in Application Insights
+(`gen_ai.input.messages` and `gen_ai.output.messages` on the `invoke_agent` and `chat` spans), so the extracts, the question and the answer
+land there. **[documented]** Learn says tracing is off until a project is
+connected to Application Insights, then collects for all agents in the project; the documented ways to limit it are to disconnect
+Application Insights, restrict who holds Log Analytics Reader (and Privileged Monitoring Data Reader where the tables are protected), apply
+retention policies, and redact personal data. We found no per-agent switch for content recording, so we changed nothing.
+Treat the connected Application Insights as holding document text.
+
 ### A7. Why MCP on Azure Functions for our own data, and why do we validate the audience ourselves?
 
 **Say:** "Our member API is ours, so we issue it its own audience, and the server checks that the token was meant for it."
@@ -267,10 +327,81 @@ because the popular one stopped being free."
 - **[open]** The hosted agent also exports a steady stream of telemetry about its own observability exporter (about 36 posts to an
   `observabilityService` OTLP endpoint in four minutes while idle, plus token-acquisition spans). Cause and switch-off unknown.
 - **[open]** Whether our token-redaction processors run before the hosting library's exporter in the hosted agent. A search for `eyJ`
-  and `Bearer ` across three days of telemetry found nothing, but only a test ping has gone through the hosted agent since connecting.
+  and `Bearer ` across three days of telemetry found nothing, but only a test ping has gone through the hosted agent since connecting. Offline order is now tested; see B6a.
 - **[observed, 20 Oct]** Agent Framework workflow telemetry is **opt-in**: spans appear only if the builder calls `WithOpenTelemetry()`; registering the `Microsoft.Agents.AI.Workflows` source is not enough. We had not, so there were no workflow spans. It is now on, with content recording off, and a test checks both. **[observed, 20 Oct 22:11 UTC]** Seen live: one operation id spans the bot, Foundry, the hosted agent and the MCP function, and the workflow and executor spans carry no message content.
 - **[observed]** The bot's service name was `unknown_service:dotnet`; it is now set to `compass-bot`. Application Insights ingestion lags by a few
   minutes, so wait before concluding "nothing arrived".
+
+### B6a. Agent 365 observability: findings and what was built (offline tests, then a live check in dev on 22 Oct 2026)
+**What was built (option 1: use the hosting library's own exporter).** Our code does not start the export. `--agent365` on the publish tool writes
+`FOUNDRY_AGENT365_TRACING_ENABLED=true` into each hosted agent's definition, and `ValidateAgent365Tracing` fails fast at startup, naming the missing
+variables (never their values), if that flag is on but `FOUNDRY_HOSTING_ENVIRONMENT`, `FOUNDRY_AGENT_INSTANCE_CLIENT_ID` or `FOUNDRY_AGENT_TENANT_ID`
+is missing. **Export is not off by default, though:** in the dev environment a version published *without* the flag already exported to Agent 365
+(see "Live check, 22 Oct" below), so the platform must set it, and `--agent365` is an explicit marker rather than a switch. We add our own
+`invoke_agent` span around each request and an `execute_tool` span around the MCP call (ZavaApi) and the Graph retrieval call (SharePoint), in
+`Agent365Telemetry.cs`. Application Insights export is unchanged and runs alongside. Our spans carry no content; a failed span carries only the
+exception type name. The brief's token-resolver interface and `Agent365__*` settings were **not** built: the library owns token acquisition, so
+there is nothing for them to configure.
+**Redaction gaps closed.** The activity redactor now also covers `StatusDescription`; the log redactor replaces an exception whose text holds a
+token with a redacted copy (`RedactedException`). Span events (an instrumentation's exception event holds the message and stack trace) cannot be edited once added, so the activity
+redactor drops a span from every exporter if any event holds a token, rather than export it (**observed** offline with both the simple and the
+batch export processor; the cost is that one span is lost from Application Insights as well). Tests prove an exporter registered after the redactors never sees a token (and a control shows one registered before them does),
+which closes the redaction-order **[open]** item in B6 for the offline pipeline. The live agent has not been re-checked.
+**Still [open]:** whether a user-set `FOUNDRY_AGENT365_TRACING_ENABLED=false` overrides the platform's setting and stops the export (not tried);
+whether Agent 365 accepted the spans (an HTTP 200 does not prove it); the items below marked **[open]**.
+
+**Live check, 22 Oct 2026** (dev environment; Application Insights queries, not the Agent 365 portal).
+- **[observed]** With the flag unset in the definition, `ZavaApiAgent` version 1 made 1,439 posts between 19 and 21 Oct to the Agent 365 service on the
+  app-only route (`/observabilityService/tenants/<tenant>/otlp/agents/<id>/traces`), all HTTP 200, about 1.4 s each, each paired with one
+  `DefaultAzureCredential` token request. The agent id in the URL was that version's instance identity. The library only exports when the flag is
+  `true`, so the platform sets it, and the earlier claim here that export is off by default is withdrawn.
+- **[observed]** Foundry accepts a user-set `FOUNDRY_*` variable: version 2 of both agents, published with `--agent365`, went `active` and shows the
+  variable in its stored definition. The instance identity is the same for version 1 and version 2, so the Agent 365 agent id does not change per version.
+- **[observed]** With the bot on version 2, our `invoke_agent` and `execute_tool` spans appeared in Application Insights for both agents (seven spans in
+  the window), carrying agent id, name, version, blueprint id, tenant id and the tool name and type. None carried an input or output message, a tool
+  argument or a tool result.
+- **[observed]** In the same window 199 posts to Agent 365 returned HTTP 200, each to the URL of the right agent identity. A search of every request,
+  dependency, trace and exception for `eyJ` and `Bearer ` found nothing, and there were no exceptions.
+- **[observed]** Every span, ours included, carried a `user.id`. It was the same value on both agents and for both demo people, and it resolved to the
+  bot's managed identity: the calling service, added by the platform, not a person. Our code still adds no person identifier.
+- **[observed]** Foundry's own spans for the prompt agent (role `responsesapi`) carried `gen_ai.input.messages`, `gen_ai.output.messages`,
+  `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`, so the question text and tool results are in Application Insights. That is platform
+  tracing, not our code. **[open]** Whether it can be turned off, and whether it is also sent to Agent 365.
+- **[observed]** The tenant has an `AGENT_365` licence SKU (5 of 8 assigned), so `tenant_not_licensed` is unlikely, though not ruled out.
+- **[open]** Whether Agent 365 shows the runs. A 200 is also returned for dropped spans, so look in the Agent 365 view for runs from each agent.
+
+Findings from the decompiled packages. Evidence tags: **[observed]** read in the decompiled `Azure.AI.AgentServer.Core 1.0.0-beta.26` and `Microsoft.OpenTelemetry 1.0.0-beta.1`;
+**[documented]** Learn or the package README; **[open]** cannot be settled offline.
+- **[observed]** `Azure.AI.AgentServer.Responses` (beta.6) already brings `Microsoft.OpenTelemetry` transitively, with the Agent 365 runtime
+  (exporter, `InvokeAgentScope`, `ExecuteToolScope`, `BaggageBuilder`) merged into that one assembly. No new package is needed.
+- **[observed]** The hosting library itself calls `UseMicrosoftOpenTelemetry` while building the host. The distro throws
+  "Multiple calls to UseMicrosoftOpenTelemetry on the same IServiceCollection are not supported", so **this repo must not call it**.
+- **[observed]** The library already turns on its own Agent 365 export (app-only, `/observabilityService/...` route) when
+  `FOUNDRY_HOSTING_ENVIRONMENT` is set, `FOUNDRY_AGENT365_TRACING_ENABLED` is `true` and `FOUNDRY_AGENT_INSTANCE_CLIENT_ID` is set. It acquires its
+  token with `DefaultAzureCredential` on the instance managed identity. This very likely explains the idle `observabilityService`
+stream in B6. The variables are set by the platform: see the live check above (a version published without our flag exported anyway).
+- **[observed]** Our `configure` callback, where `AddTokenRedaction()` runs, executes before the library's telemetry setup, so our
+  redactors are registered ahead of the Agent 365 exporter. The library's `FoundryEnrichmentProcessor` is registered after the exporter and
+  sets agent id and tenant id in `OnEnd`. **[open]** A test must prove the order, and whether the enrichment can lose a race with the
+  batch export is unverified.
+- **[observed]** The exporter runs on a batch thread, never on the request path; it catches token and HTTP failures. It does log exception
+  objects, which pass through our log redactor. Agent 365 receives traces only.
+- **[observed]** The distro copies baggage keys, including content keys (`gen_ai.input.messages` and others) and PII keys (`user.email`,
+  `user.name`), onto spans. Never put those in baggage. Our baggage is limited to the tenant id, agent id and agent name.
+- **[open]** Agent 365 treats `gen_ai.conversation.id` as the main key for grouping one run into a conversation, and our spans do not carry it, so
+  they may show as separate runs. The hosted agent cannot supply one: the bot sends no `conversation` or `previous_response_id` on the Responses
+  call (**observed** in the bot code), and the only id the agent has is the per-call response id, which would make every call its own
+  conversation. We did **not** read one from the request, because the design is that no agent accepts a caller-supplied session, conversation
+  or response id (brief rule 8). A sound design, not built: the bot passes its own minted, opaque session id in a dedicated field used for
+  telemetry only, never for state or authorisation. Do not use the Responses `conversation` field for it: it refers to a stored conversation
+  object, and whether an unknown id is accepted is **unverified**.
+- **[documented]** Spans are accepted only if the URL agent id, the token `appid` and each span's `gen_ai.agent.id` match, and the tenant
+  matches. A tenant with no assigned M365 E7 or Agent 365 licence returns 200 but drops spans (`tenant_not_licensed`). An agent instance
+  registered with Agent 365 needs no `Agent365.Observability.OtelWrite` role; an unregistered identity needs that role plus admin consent.
+  Creating an Entra agent identity alone does not register the instance.
+- **[open]** Whether the managed-identity token the library acquires is accepted by Agent 365 (Learn's S2S recipe is a different, two-step
+  agent-identity token chain), and whether the library validates it as app-only.
+- **[open]** The idle-stream cause may instead be a feedback loop (HTTP instrumentation of the exporter's own posts). **[observed, 22 Oct]** Each post is paired with one token request, and the stream continues at a few posts a minute while almost idle (121 posts in about 21 minutes for `SharePointRetrievalAgent` version 2 with two requests). That fits a loop but does not prove one.
 
 ### B7. Teams packaging and publishing (status: **[observed]** one-to-one works for Maya and Daniel, and a group-chat @mention works, and Microsoft 365 Copilot works)
 - **[observed]** `developer.name` over 32 characters is rejected by the Teams admin center
@@ -332,3 +463,5 @@ scoping and Entra Agent ID.
 4. ~~Is route B slower than route A?~~ **[observed, 18 Oct]** About three times slower in a small single-session sample (A6); the cause is not isolated.
 5. Move to the built-in impersonation role (A4). **[open]**
 6. Can a Foundry-published agent get a person's delegated token through Entra Agent ID (A2)? **[open]**, research only.
+7. Does the relevance gate ever help? The 22 Oct scores overlap between relevant and not-relevant questions (A6a), so it ships off (`MinRelevance=0`). **[open]** Re-measure on real documents before turning it on.
+8. Can Foundry content recording (extracts, questions, answers in Application Insights) be limited per agent? We found no such setting (A6a). **[open]**
